@@ -1,0 +1,129 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Room map</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 14px -apple-system, system-ui, sans-serif; overflow: hidden; }
+  #info { position: absolute; top: 12px; left: 12px; background: rgba(0,0,0,.55); padding: 8px 12px; border-radius: 6px; line-height: 1.6; font-variant-numeric: tabular-nums; }
+  #info b { color: #fff; }
+  .label { position: absolute; transform: translate(-50%, -140%); background: rgba(0,0,0,.65); padding: 2px 6px; border-radius: 4px; font-size: 12px; pointer-events: none; white-space: nowrap; }
+  .label.target { color: #ff5a4e; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+               "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+</script>
+</head>
+<body>
+<div id="info"><b>Room map</b><br><span id="status">loading room</span></div>
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x111111);
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.05, 100);
+camera.position.set(0, 4, 4);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(devicePixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, -0.3, -2);
+controls.update();
+addEventListener("resize", () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+let floor = 1;
+const buffer = await (await fetch("/map/room")).arrayBuffer();
+const head = new DataView(buffer);
+const count = head.getUint32(0, true);
+floor = head.getFloat32(4, true);
+if (count) {
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(buffer, 8, count * 3), 3));
+  geometry.setAttribute("color", new THREE.BufferAttribute(new Uint8Array(buffer, 8 + count * 12, count * 3), 3, true));
+  scene.add(new THREE.Points(geometry, new THREE.PointsMaterial({ size: 0.025, vertexColors: true })));
+}
+const grid = new THREE.GridHelper(20, 20, 0x444444, 0x2a2a2a);
+grid.position.y = -floor;
+scene.add(grid);
+
+const rig = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.08, 0.12), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+scene.add(rig);
+const aim = new THREE.ArrowHelper(new THREE.Vector3(0, 0, -1), new THREE.Vector3(), 0.8, 0x4ea1ff, 0.15, 0.08);
+scene.add(aim);
+
+const people = new Map();
+function person(id) {
+  const group = new THREE.Group();
+  const material = new THREE.MeshBasicMaterial({ color: 0x3ddc84 });
+  const headBall = new THREE.Mesh(new THREE.SphereGeometry(0.11, 24, 16), material);
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 1, 8), material);
+  const disc = new THREE.Mesh(new THREE.RingGeometry(0.18, 0.24, 32), new THREE.MeshBasicMaterial({ color: 0x3ddc84, side: THREE.DoubleSide }));
+  disc.rotation.x = -Math.PI / 2;
+  group.add(headBall, body, disc);
+  const label = document.createElement("div");
+  label.className = "label";
+  document.body.appendChild(label);
+  scene.add(group);
+  return { group, material, disc, body, label };
+}
+
+function place(p, data) {
+  const [x, y, z] = data.p;
+  p.group.position.set(x, 0, z);
+  p.group.children[0].position.y = y;
+  const height = y + floor;
+  p.body.scale.y = Math.max(height - 0.11, 0.01);
+  p.body.position.y = -floor + p.body.scale.y / 2;
+  p.disc.position.y = -floor + 0.01;
+  const colour = data.target ? 0xff5a4e : 0x3ddc84;
+  p.material.color.setHex(colour);
+  p.disc.material.color.setHex(colour);
+  p.label.className = data.target ? "label target" : "label";
+  p.label.textContent = `#${data.id}  ${data.range.toFixed(1)} m`;
+}
+
+async function poll() {
+  try {
+    const live = await (await fetch("/map/live")).json();
+    const [az, el] = live.pose.map(v => v * Math.PI / 180);
+    aim.setDirection(new THREE.Vector3(Math.cos(el) * Math.sin(az), Math.sin(el), -Math.cos(el) * Math.cos(az)));
+    const seen = new Set();
+    for (const data of live.people) {
+      seen.add(data.id);
+      if (!people.has(data.id)) people.set(data.id, person(data.id));
+      place(people.get(data.id), data);
+    }
+    for (const [id, p] of people) {
+      if (!seen.has(id)) { scene.remove(p.group); p.label.remove(); people.delete(id); }
+    }
+    document.getElementById("status").textContent =
+      `${count.toLocaleString()} room points, rig ${floor.toFixed(2)} m up, ${live.people.length} ${live.people.length === 1 ? "person" : "people"}`;
+  } catch {
+    document.getElementById("status").textContent = "app not reachable";
+  }
+  setTimeout(poll, 100);
+}
+poll();
+
+const v = new THREE.Vector3();
+renderer.setAnimationLoop(() => {
+  controls.update();
+  renderer.render(scene, camera);
+  for (const p of people.values()) {
+    v.copy(p.group.children[0].position).add(p.group.position).project(camera);
+    p.label.style.display = v.z < 1 ? "" : "none";
+    p.label.style.left = `${(v.x + 1) / 2 * innerWidth}px`;
+    p.label.style.top = `${(1 - v.y) / 2 * innerHeight}px`;
+  }
+});
+</script>
+</body>
+</html>

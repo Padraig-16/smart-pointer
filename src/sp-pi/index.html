@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pan-Tilt Camera</title>
+<style>
+  :root { --bg: #111; --fg: #eee; --muted: #888; --btn: #2a2a2a; --btn-hi: #3a3a3a; --warn: #e0a040; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 15px system-ui, sans-serif; display: flex; flex-wrap: wrap; gap: 20px; padding: 16px; justify-content: center; }
+  img { cursor: crosshair; width: min(100%, 960px); aspect-ratio: 4 / 3; background: #000; border-radius: 6px; }
+  .side { display: flex; flex-direction: column; gap: 16px; align-items: center; min-width: 220px; }
+  .pad { display: grid; grid-template-columns: repeat(3, 64px); grid-template-rows: repeat(3, 64px); gap: 6px; }
+  button { background: var(--btn); color: var(--fg); border: 0; border-radius: 6px; font-size: 22px; cursor: pointer; touch-action: manipulation; }
+  button:hover { background: var(--btn-hi); }
+  button:active { transform: scale(0.96); }
+  .steps { display: flex; gap: 6px; }
+  .steps button { font-size: 14px; padding: 8px 12px; }
+  .steps button.on { outline: 2px solid var(--fg); }
+  .status { color: var(--muted); font-variant-numeric: tabular-nums; text-align: center; line-height: 1.6; }
+  .warn { color: var(--warn); }
+  .face { color: #ff4d4d; }
+  #record.live { background: #a32020; }
+  .rec-link { color: var(--fg); font-size: 13px; }
+  .wide { font-size: 15px; padding: 10px 16px; width: 100%; }
+  label { color: var(--muted); font-size: 13px; }
+  .stats { display: grid; grid-template-columns: auto auto; gap: 4px 16px; margin: 0; width: 100%; font-variant-numeric: tabular-nums; font-size: 13px; }
+  .stats dt { color: var(--muted); }
+  .view { position: relative; width: min(100%, 960px); }
+  .view img { width: 100%; display: block; }
+  .stats dd { margin: 0; text-align: right; }
+  .bar { display: inline-block; width: 60px; height: 6px; background: var(--btn); border-radius: 3px; margin-right: 6px; vertical-align: middle; overflow: hidden; }
+  .bar i { display: block; height: 100%; background: var(--fg); }
+</style>
+</head>
+<body>
+<div class="view">
+  <img id="feed" src="/stream.mjpg" alt="Live camera feed, click to aim">
+</div>
+<div class="side">
+  <div class="pad">
+    <span></span><button data-dx="0" data-dy="1" aria-label="Tilt up">▲</button><span></span>
+    <button data-dx="-1" data-dy="0" aria-label="Pan left">◀</button>
+    <button id="centre" aria-label="Centre">●</button>
+    <button data-dx="1" data-dy="0" aria-label="Pan right">▶</button>
+    <span></span><button data-dx="0" data-dy="-1" aria-label="Tilt down">▼</button><span></span>
+  </div>
+  <label>Step</label>
+  <div class="steps">
+    <button data-step="2">2°</button><button data-step="10" class="on">10°</button><button data-step="30">30°</button>
+  </div>
+  <button id="survey" class="wide">Survey: On</button>
+  <button id="detect" class="wide">Face detection: On</button>
+  <button id="record" class="wide">● Record</button>
+  <a id="lastRec" class="rec-link" hidden></a>
+  <label for="light">Light</label>
+  <div class="steps">
+    <button id="lightToggle">Off</button>
+    <input id="light" type="range" min="0" max="255" value="0" aria-label="Light brightness">
+  </div>
+  <div class="status" id="status">Connecting…</div>
+  <dl class="stats" id="stats"></dl>
+  <label>Click the video to aim. Arrows move (pauses survey), C centres, L light, S survey, F faces, R record</label>
+</div>
+<script>
+  let step = 10, x = 0, y = 0;
+  const status = document.getElementById("status");
+  const surveyBtn = document.getElementById("survey");
+  const detectBtn = document.getElementById("detect");
+  const post = async path => show(await (await fetch(path, { method: "POST" })).json());
+  detectBtn.onclick = () => post(`/detect?on=${detectBtn.textContent.endsWith("On") ? 0 : 1}`);
+  surveyBtn.onclick = () => post(`/survey?on=${surveyBtn.textContent.endsWith("On") ? 0 : 1}`);
+  const statsEl = document.getElementById("stats");
+  const warn = (bad, text) => bad ? `<span class="warn">${text}</span>` : text;
+  const bar = pct => `<span class="bar"><i style="width:${Math.min(100, pct)}%"></i></span>`;
+  const flags = t => [t & 1 && "under-voltage", t & 2 && "freq capped", t & 4 && "throttled", t & 8 && "temp limit"].filter(Boolean).join(", ");
+  const hms = sec => `${Math.floor(sec / 3600)}h ${Math.floor(sec / 60) % 60}m`;
+  function showStats(s) {
+    const rows = [
+      ["Pi CPU", s.cpu, () => bar(s.cpu) + warn(s.cpu > 85, `${s.cpu}%`)],
+      ["Pi temp", s.temp, () => warn(s.temp >= 75, `${s.temp} °C`)],
+      ["Pi memory", s.mem_used, () => `${s.mem_used} / ${s.mem_total} MB`],
+      ["Pi power", s.throttled, () => s.throttled ? warn(true, flags(s.throttled)) : "OK"],
+      ["Pi uptime", s.uptime, () => hms(s.uptime)],
+      ["Servo supply", s.volts, () => warn(s.volts < 11, `${s.volts.toFixed(1)} V`)],
+      ["Gimbal", s.pan, () => s.feedback_age > 1 ? warn(true, "no feedback") : `${s.pan}°, ${s.tilt}°`],
+      ["Link", s.link, () => `${s.link === "mac" ? "Mac in control" : "local"}` + (s.failsafes ? warn(true, `, ${s.failsafes} failsafe`) : "")],
+      ["Stream", s.fps, () => `${s.fps} fps`],
+      ["Detection", s.detect_ms, () => `${s.detect_ms} ms/frame`],
+      ["Tracks", s.tracks, () => `${s.tracks}`],
+      ["Target", s.target, () => `#${s.target} at ${s.target_speed} deg/s`],
+    ];
+    statsEl.innerHTML = rows.filter(r => r[1] !== undefined && r[1] !== null).map(([k, , v]) => `<dt>${k}</dt><dd>${v()}</dd>`).join("");
+  }
+  const recordBtn = document.getElementById("record"), lastRec = document.getElementById("lastRec");
+  recordBtn.onclick = () => post(`/record?on=${recordBtn.classList.contains("live") ? 0 : 1}`);
+  function showRecording(s) {
+    recordBtn.hidden = !("recording" in s);
+    const live = s.recording !== null && s.recording !== undefined;
+    recordBtn.classList.toggle("live", live);
+    recordBtn.textContent = live ? `■ Stop ${Math.floor(s.recording / 60)}:${String(s.recording % 60).padStart(2, "0")}` : "● Record";
+    lastRec.hidden = !s.last_recording;
+    if (s.last_recording) {
+      lastRec.href = `/recordings/${s.last_recording}`;
+      lastRec.download = s.last_recording;
+      lastRec.textContent = `Download ${s.last_recording}`;
+    }
+  }
+  function show(s) {
+    x = s.x; y = s.y;
+    showStats(s);
+    showRecording(s);
+    if (document.activeElement !== slider) showLight(s.light);
+    surveyBtn.hidden = detectBtn.hidden = s.survey === undefined;
+    surveyBtn.textContent = `Survey: ${s.survey ? "On" : "Off"}`;
+    surveyBtn.classList.toggle("on", s.survey);
+    detectBtn.textContent = `Face detection: ${s.detect ? "On" : "Off"}`;
+    detectBtn.classList.toggle("on", s.detect);
+    const face = s.faces ? `<span class="face">Face found</span>` : (s.survey ? "Scanning ±90°" : "Manual");
+    status.innerHTML = `Pan ${Math.round(s.x)}° · Tilt ${Math.round(s.y)}°<br>${face}`;
+  }
+  async function go(nx, ny) {
+    await post(`/move?x=${nx}&y=${ny}`);
+  }
+  document.getElementById("feed").onclick = async e => {
+    const r = e.target.getBoundingClientRect();
+    const u = (e.clientX - r.left) / r.width, v = (e.clientY - r.top) / r.height;
+    await post(`/aim?u=${u.toFixed(3)}&v=${v.toFixed(3)}`);
+  };
+  const nudge = (dx, dy) => go(x + dx * step, y + dy * step);
+  document.querySelectorAll("[data-dx]").forEach(b => b.onclick = () => nudge(+b.dataset.dx, +b.dataset.dy));
+  document.getElementById("centre").onclick = () => go(0, 0);
+  document.querySelectorAll("[data-step]").forEach(b => b.onclick = () => {
+    step = +b.dataset.step;
+    document.querySelectorAll("[data-step]").forEach(o => o.classList.toggle("on", o === b));
+  });
+  const keys = { ArrowUp: [0, 1], ArrowDown: [0, -1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] };
+  addEventListener("keydown", e => {
+    if (keys[e.key]) { e.preventDefault(); nudge(...keys[e.key]); }
+    if (e.key === "c" || e.key === "C") go(0, 0);
+    if (e.key === "s" || e.key === "S") surveyBtn.click();
+    if (e.key === "f" || e.key === "F") detectBtn.click();
+    if ((e.key === "r" || e.key === "R") && !recordBtn.hidden) recordBtn.click();
+  });
+  const slider = document.getElementById("light"), toggle = document.getElementById("lightToggle");
+  let lastOn = 255;
+  function showLight(level) {
+    slider.value = level;
+    toggle.textContent = level > 0 ? "On" : "Off";
+    toggle.classList.toggle("on", level > 0);
+  }
+  async function setLight(level) {
+    if (level > 0) lastOn = level;
+    showLight(level);
+    await fetch(`/light?level=${level}`, { method: "POST" });
+  }
+  slider.oninput = () => setLight(+slider.value);
+  toggle.onclick = () => setLight(+slider.value > 0 ? 0 : lastOn);
+  addEventListener("keydown", e => { if (e.key === "l" || e.key === "L") toggle.click(); });
+  const poll = async () => { try { show(await (await fetch("/state")).json()); } catch {} };
+  poll(); setInterval(poll, 700);
+</script>
+</body>
+</html>

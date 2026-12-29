@@ -1,0 +1,13 @@
+[Unit]
+Description=Smart pointer pan-tilt camera
+After=network.target
+
+[Service]
+User=@USER@
+EnvironmentFile=@HOME@/sp-pi/token.env
+ExecStart=/usr/bin/python3 @HOME@/sp-pi/app.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
